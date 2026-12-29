@@ -120,12 +120,11 @@ static void tool_path(const char *name, char *out, size_t sz)
 static char g_link_u8[MAXU8] = "";
 static char g_target_u8[MAXU8] = "";
 static char g_sync_exe[MAXU8] = "";
-/* Workspace-root ws_objects path relative to the git repo (forward slashes,
- * no trailing slash), set on each SccOpenProject. Secondary targets in subdirs
- * (e.g. update\app.pbt) ask PB for <proj>/update/<obj> because .pbg paths are
- * relative to that .pbg; under the single-ws_objects layout the canonical Git
- * file is <proj>/ws_objects/<obj>. map_ws_rel falls back to this prefix. */
-static char g_wso_pref[MAXU8] = "";
+/* Each target has its own ws_objects next to its .pbt/.pbl/.pbg files:
+ * <proj>/<obj> -> <proj>/ws_objects/<obj>,
+ * <proj>/update/<obj> -> <proj>/update/ws_objects/<obj>.
+ * The target directory prefix disambiguates same-named PBLs and objects
+ * across targets, so no cross-target fallback is ever used. */
 /* Auto-detected PB9 rebuild inputs (only feed PBGitSync.exe). Ini values
  * (PBW=/PB90=) always win when present. */
 static char g_pbw_auto[MAXU8] = "";    /* first *.pbw found in the PB workspace dir */
@@ -1154,6 +1153,94 @@ static int run_importer_batch(const char *args, const char *outpath)
     return (int)rc;
 }
 
+/* Run one target's incremental ORCA import loop (small batches, crash-safe). */
+static void run_online_import_target(const char *proj, const char *wso,
+                                     const char *state, const char *outpath)
+{
+    char args[MAXU8 * 2];
+    int batch = 20, round, stall = 0, rc;
+    pb_log("online import start project=%s wso=%s", proj, wso);
+    for (round = 0; round < 250; round++) {
+        FILE *f;
+        int done = 0, okcount = -1;
+        snprintf(args, sizeof(args),
+                 "\"%s\" \"%s\" --state \"%s\" --exclude \"%s\" --limit %d",
+                 proj, wso, state, g_exclude_file, batch);
+        rc = run_importer_batch(args, outpath);
+        f = fopen(outpath, "rb");
+        if (f) {
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                if (strstr(line, "selected 0 objects")) { done = 1; break; }
+                if (strncmp(line, "DONE: ok=", 9) == 0) okcount = atoi(line + 9);
+            }
+            fclose(f);
+        }
+        if (done) { pb_log("online import: no pending objects"); break; }
+        if (rc == 0 || rc == 4) {
+            if (okcount > 0) {
+                stall = 0;
+                if (batch < 20) batch = 20;
+            } else if (++stall >= 3) {
+                pb_log("online import stopped: %d batches with no progress (rc=%d)", stall, rc);
+                break;
+            }
+            continue;
+        }
+        pb_log("online import batch crashed rc=%d, reducing limit", rc);
+        batch /= 2;
+        stall++;
+        if (batch < 1 || stall >= 6) {
+            pb_log("online import stopped after repeated crashes");
+            break;
+        }
+    }
+    pb_log("online import finished after %d batches", round);
+}
+
+/* Enumerate every secondary target's ws_objects under the workspace root.
+ * Each target gets its own state file; same-named PBLs/objects in different
+ * targets therefore never collide in the importer's incremental cache. */
+static void import_ws_tree(const char *dir, int depth, const char *state,
+                           const char *outpath, const char *primary_wso)
+{
+    char pat[MAXU8], sub[MAXU8], sub_state[MAXU8];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    if (depth > 4) return;
+    snprintf(pat, sizeof(pat), "%s\\*", dir);
+    h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const char *slash;
+        unsigned long hash = 2166136261UL;
+        const char *q;
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        snprintf(sub, sizeof(sub), "%s\\%s", dir, fd.cFileName);
+        if (_stricmp(fd.cFileName, "ws_objects") == 0) {
+            if (_stricmp(sub, primary_wso) != 0) {
+                for (q = sub; *q; q++) {
+                    hash ^= (unsigned char)*q;
+                    hash *= 16777619UL;
+                }
+                slash = strrchr(state, '\\');
+                if (slash) {
+                    snprintf(sub_state, sizeof(sub_state), "%.*s\\%s_%08lx.txt",
+                             (int)(slash - state), state,
+                             "pbgitbridge_state", hash);
+                } else {
+                    snprintf(sub_state, sizeof(sub_state), "%s_%08lx.txt", state, hash);
+                }
+                run_online_import_target(dir, sub, sub_state, outpath);
+            }
+            continue; /* never recurse into ws_objects itself */
+        }
+        import_ws_tree(sub, depth + 1, state, outpath, primary_wso);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
 /* Debounced online ORCA import after a Get Latest Version finishes.
  * PB9's batch Get stages .sr* files then deletes them without importing them
  * into PBL, and we verified ORCA can write PBL while PB9 is running (PBLs are
@@ -1181,53 +1268,12 @@ static DWORD WINAPI online_import_watch(LPVOID param)
         if (!g_online_import) continue;
         if (!proj[0] || !wso[0] || !state[0]) continue;
         {
-            char outpath[MAX_PATH], args[MAXU8 * 2];
-            int batch = 20, round, stall = 0, rc;
+            char outpath[MAX_PATH];
             GetTempPathA(MAX_PATH, outpath);
             snprintf(outpath + strlen(outpath), MAX_PATH - strlen(outpath),
                      "pbgitbridge_online_out_%lu.txt", (unsigned long)GetCurrentProcessId());
-            pb_log("online import start project=%s", proj);
-            for (round = 0; round < 250; round++) {
-                FILE *f;
-                int done = 0, okcount = -1;
-                snprintf(args, sizeof(args),
-                         "\"%s\" \"%s\" --state \"%s\" --exclude \"%s\" --limit %d",
-                         proj, wso, state,
-                         g_exclude_file, batch);
-                rc = run_importer_batch(args, outpath);
-                f = fopen(outpath, "rb");
-                if (f) {
-                    char line[512];
-                    while (fgets(line, sizeof(line), f)) {
-                        if (strstr(line, "selected 0 objects")) { done = 1; break; }
-                        if (strncmp(line, "DONE: ok=", 9) == 0) okcount = atoi(line + 9);
-                    }
-                    fclose(f);
-                }
-                if (done) { pb_log("online import: no pending objects"); break; }
-                if (rc == 0 || rc == 4) {
-                    /* rc=4 means ORCA compile failure (not a crash). Neither
-                     * case should shrink the batch; stop only after several
-                     * consecutive batches with zero successful imports. */
-                    if (okcount > 0) {
-                        stall = 0;
-                        if (batch < 20) batch = 20;
-                    } else if (++stall >= 3) {
-                        pb_log("online import stopped: %d batches with no progress (rc=%d)",
-                               stall, rc);
-                        break;
-                    }
-                    continue;
-                }
-                pb_log("online import batch crashed rc=%d, reducing limit", rc);
-                batch /= 2;
-                stall++;
-                if (batch < 1 || stall >= 6) {
-                    pb_log("online import stopped after repeated crashes");
-                    break;
-                }
-            }
-            pb_log("online import finished after %d batches", round);
+            run_online_import_target(proj, wso, state, outpath);
+            import_ws_tree(proj, 0, state, outpath, wso);
         }
     }
     return 0;
@@ -1598,17 +1644,6 @@ __declspec(dllexport) SCCRTN __cdecl SccOpenProject(
         pb_log("  import paths: project=%s wso=%s state=%s",
                ctx->imp_project, ctx->imp_wso[0] ? ctx->imp_wso : "(none)",
                ctx->imp_state[0] ? ctx->imp_state : "(none)");
-        if (ctx->imp_wso[0]) {
-            char wso_rel[MAXU8];
-            if (rel_path_u8(ctx->repo_utf8, ctx->imp_wso, wso_rel, sizeof(wso_rel))) {
-                strncpy(g_wso_pref, wso_rel, MAXU8 - 1); g_wso_pref[MAXU8 - 1] = '\0';
-                pb_log("  map fallback: workspace ws_objects rel=[%s]", g_wso_pref);
-            } else {
-                g_wso_pref[0] = '\0';
-            }
-        } else {
-            g_wso_pref[0] = '\0';
-        }
     }
 
     pb_log("SccOpenProject OK repo=%s", ctx->repo_ansi);
@@ -1703,26 +1738,6 @@ static int map_ws_rel(const char *rel, const char *tracked, size_t tracked_len,
         if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
     }
 
-    /* Secondary target fallback: <proj>/<sub>/<file> -> <proj>/ws_objects/<file>.
-     * Only accept paths strictly inside this workspace, and only when the
-     * subdirectory has no own ws_objects hit above. */
-    if (g_wso_pref[0]) {
-        size_t wlen = strlen(g_wso_pref);
-        size_t plen = wlen > 11 ? wlen - 11 : 0; /* strip "/ws_objects" */
-        if (plen > 0 && dirlen > plen &&
-            _strnicmp(rel, g_wso_pref, plen) == 0 && rel[plen] == '/') {
-            snprintf(out, (size_t)outsz, "%s/%s", g_wso_pref, base);
-            if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
-            if (dot && _stricmp(dot, ".pbl") == 0) {
-                snprintf(out, (size_t)outsz, "%s/%.*s.pbt",
-                         g_wso_pref, (int)(dot - base), base);
-                if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
-                snprintf(out, (size_t)outsz, "%s/%.*s.pbg",
-                         g_wso_pref, (int)(dot - base), base);
-                if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
-            }
-        }
-    }
     return 0;
 }
 
@@ -2005,18 +2020,6 @@ static int derive_ws_rel(const char *rel, char *out, int outsz)
     if (dirlen == 10 && memcmp(rel, "ws_objects", 10) == 0) return 0;
     if (dirlen == 11 && memcmp(rel, "/ws_objects", 11) == 0) return 0;
 
-    /* Secondary target fallback for brand-new objects (not yet in git ls-files):
-     * a sub-target like <proj>/update/<obj>.sr* has no own ws_objects directory;
-     * its exports belong in the workspace root's ws_objects, matching map_ws_rel. */
-    if (g_wso_pref[0]) {
-        size_t wlen = strlen(g_wso_pref);
-        size_t plen = wlen > 11 ? wlen - 11 : 0; /* strip "/ws_objects" */
-        if (plen > 0 && dirlen > plen &&
-            _strnicmp(rel, g_wso_pref, plen) == 0 && rel[plen] == '/') {
-            snprintf(out, (size_t)outsz, "%s/%s", g_wso_pref, slash + 1);
-            return 1;
-        }
-    }
     snprintf(out, (size_t)outsz, "%.*s/ws_objects/%s", (int)dirlen, rel, slash + 1);
     return 1;
 }
@@ -2258,10 +2261,31 @@ static void co_clear_files(const char *root_u8, LONG nFiles, LPCSTR *lpFileNames
     }
 }
 
+/* Create every missing parent directory of an ANSI file path so a secondary
+ * target's own ws_objects directory is created on first Add Source. */
+static void ensure_parent_dir(const char *ansi_path)
+{
+    char dir[MAXANSI];
+    char *p;
+    size_t n;
+    if (!ansi_path || !*ansi_path) return;
+    n = strlen(ansi_path);
+    if (n >= sizeof(dir)) return;
+    memcpy(dir, ansi_path, n + 1);
+    for (p = dir + 3; *p; p++) {
+        if (*p == '\\' || *p == '/') {
+            char sep = *p;
+            *p = '\0';
+            CreateDirectoryA(dir, NULL);
+            *p = sep;
+        }
+    }
+}
+
 /* PB9 exports freshly modified objects to the flat local path it passes to
- * SCC (e:\pb9src\<obj>.sr*), while Git tracks ws_objects/<obj>.sr*. Copy the
- * exported file into the tracked path before staging, so a Check In always
- * commits the IDE's latest code instead of a stale ws_objects copy. */
+ * SCC (e:\pb9src\<obj>.sr*), while Git tracks <dir>/ws_objects/<obj>.sr*.
+ * Copy the exported file into the tracked path of its own target before
+ * staging, so a Check In commits the IDE's latest code into the right target. */
 static void sync_flat_to_ws(GITCTX *ctx, LPCSTR ansi_file,
                             const char *tracked, DWORD tracked_len)
 {
@@ -2297,6 +2321,7 @@ static void sync_flat_to_ws(GITCTX *ctx, LPCSTR ansi_file,
     fclose(fs);
     if (same) return;
 
+    ensure_parent_dir(dst_ansi);
     set_file_ro(dst_ansi, 0);
     if (CopyFileA(ansi_file, dst_ansi, FALSE)) {
         HANDLE h = CreateFileA(dst_ansi, FILE_WRITE_ATTRIBUTES,
@@ -2993,40 +3018,56 @@ static char *pbg_read_file(const char *ansi_path, size_t *out_len)
 static void sync_root_pbgs(GITCTX *ctx)
 {
     static char tracked[RAW_SIZE];
-    char wso_rel_u8[MAXU8];
     const char *p, *end;
     DWORD tracked_len, now = GetTickCount();
-    size_t wso_len;
     int synced = 0, copied = 0, merged = 0;
 
-    if (!ctx || !ctx->imp_wso[0] || !ctx->imp_project[0]) return;
+    if (!ctx || !ctx->imp_project[0]) return;
     if (g_pbg_sync_tick && (int)(now - g_pbg_sync_tick) >= 0 &&
         now - g_pbg_sync_tick < 10000) return;
     g_pbg_sync_tick = now;
 
     tracked_len = load_tracked(ctx, tracked, sizeof(tracked));
     if (!tracked_len) return;
-    /* Tracked entries are repo-relative with forward slashes; convert the
-     * ws_objects dir to the same form, otherwise prefix matching never hits. */
-    if (!rel_path_u8(ctx->repo_utf8, ctx->imp_wso, wso_rel_u8, sizeof(wso_rel_u8)))
-        return;
-    wso_len = strlen(wso_rel_u8);
 
+    /* Every target owns its ws_objects: sync <dir>/ws_objects/<lib>.pbg into
+     * <dir>/<lib>.pbg so PB12.6 sees registrations of newly added objects in
+     * that target only, never overwriting another target's .pbg with the same
+     * library name. Tracked entries are repo-relative UTF-8 with '/' separators. */
     p = tracked; end = tracked + tracked_len;
     while (p < end) {
         size_t len = strlen(p);
         if (len == 0) { p++; continue; }
-        if (len > wso_len + 6 &&
-            strncmp(p, wso_rel_u8, wso_len) == 0 && p[wso_len] == '/' &&
-            _stricmp(p + len - 4, ".pbg") == 0) {
-            /* <base> is the ASCII "<lib>.pbg" part - safe to splice into the
-             * ANSI (GBK) project paths directly. */
-            const char *base = p + wso_len + 1;
+        if (len > 15 && _stricmp(p + len - 4, ".pbg") == 0) {
+            const char *pend = p + len - 4;
+            const char *q = p, *wso = NULL, *base;
+            char wso_u8[MAXU8], root_u8[MAXU8];
             char wso_file_ansi[MAXU8], root_file_ansi[MAXU8];
             char *wso_buf, *root_buf;
             size_t wso_n = 0, root_n = 0;
-            snprintf(wso_file_ansi, sizeof(wso_file_ansi), "%s\\%s", ctx->imp_wso, base);
-            snprintf(root_file_ansi, sizeof(root_file_ansi), "%s\\%s", ctx->imp_project, base);
+            while (q < pend) {
+                const char *slash = (const char *)memchr(q, '/', (size_t)(pend - q));
+                size_t seglen = slash ? (size_t)(slash - q) : (size_t)(pend - q);
+                if (seglen == 10 && _strnicmp(q, "ws_objects", 10) == 0 && slash) {
+                    wso = q;
+                    break;
+                }
+                if (!slash) break;
+                q = slash + 1;
+            }
+            if (!wso) { p += len + 1; continue; }
+            base = wso + 11; /* skip "ws_objects/" */
+            if (memchr(base, '/', (size_t)(pend - base)) != NULL) { p += len + 1; continue; }
+            snprintf(wso_u8, sizeof(wso_u8), "%s/%s", ctx->repo_utf8, p);
+            if (wso > p)
+                snprintf(root_u8, sizeof(root_u8), "%s/%.*s/%s",
+                         ctx->repo_utf8, (int)(wso - p - 1), p, base);
+            else
+                snprintf(root_u8, sizeof(root_u8), "%s/%s", ctx->repo_utf8, base);
+            if (!utf8_to_ansi(wso_u8, wso_file_ansi, sizeof(wso_file_ansi)) ||
+                !utf8_to_ansi(root_u8, root_file_ansi, sizeof(root_file_ansi))) {
+                p += len + 1; continue;
+            }
             wso_buf = pbg_read_file(wso_file_ansi, &wso_n);
             if (!wso_buf) { p += len + 1; continue; }
             root_buf = pbg_read_file(root_file_ansi, &root_n);
