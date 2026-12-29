@@ -2004,6 +2004,19 @@ static int derive_ws_rel(const char *rel, char *out, int outsz)
     if (dirlen >= 11 && memcmp(rel + dirlen - 11, "/ws_objects", 11) == 0) return 0;
     if (dirlen == 10 && memcmp(rel, "ws_objects", 10) == 0) return 0;
     if (dirlen == 11 && memcmp(rel, "/ws_objects", 11) == 0) return 0;
+
+    /* Secondary target fallback for brand-new objects (not yet in git ls-files):
+     * a sub-target like <proj>/update/<obj>.sr* has no own ws_objects directory;
+     * its exports belong in the workspace root's ws_objects, matching map_ws_rel. */
+    if (g_wso_pref[0]) {
+        size_t wlen = strlen(g_wso_pref);
+        size_t plen = wlen > 11 ? wlen - 11 : 0; /* strip "/ws_objects" */
+        if (plen > 0 && dirlen > plen &&
+            _strnicmp(rel, g_wso_pref, plen) == 0 && rel[plen] == '/') {
+            snprintf(out, (size_t)outsz, "%s/%s", g_wso_pref, slash + 1);
+            return 1;
+        }
+    }
     snprintf(out, (size_t)outsz, "%.*s/ws_objects/%s", (int)dirlen, rel, slash + 1);
     return 1;
 }
@@ -2397,6 +2410,14 @@ static SCCRTN commit_files(GITCTX *ctx, LPCSTR lpComment, int *made_commit)
     comment_u8[sizeof(comment_u8) - 1] = '\0';
     /* avoid breaking command line with quotes in comment */
     for (i = 0; comment_u8[i]; i++) if (comment_u8[i] == '"') comment_u8[i] = '\'';
+    /* Nothing staged? `git commit -q` on a large repo with untracked files
+     * dumps a full status (no "nothing to commit" line) and returns 1. */
+    snprintf(cmd, sizeof(cmd), "-C \"%s\" diff --cached --quiet", ctx->repo_utf8);
+    rc = git_run_critical(cmd, out, sizeof(out), GIT_TIMEOUT_MS);
+    if (rc == 0) {
+        pb_log("  commit: nothing staged");
+        return SCC_OK;
+    }
     snprintf(cmd, sizeof(cmd), "-C \"%s\" commit -q -m \"%s\"", ctx->repo_utf8, comment_u8);
     rc = git_run_critical(cmd, out, sizeof(out), GIT_TIMEOUT_MS);
     if (rc == 0) {
@@ -2404,7 +2425,9 @@ static SCCRTN commit_files(GITCTX *ctx, LPCSTR lpComment, int *made_commit)
         pb_log("  commit OK: %s", comment_u8);
         return SCC_OK;
     }
-    if (strstr(out, "nothing to commit") != NULL) {
+    if (strstr(out, "nothing to commit") != NULL ||
+        strstr(out, "no changes added to commit") != NULL ||
+        strstr(out, "nothing added to commit") != NULL) {
         pb_log("  commit: nothing to commit");
         return SCC_OK;
     }
