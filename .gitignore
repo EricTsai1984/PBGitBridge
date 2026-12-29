@@ -1,0 +1,61 @@
+# ============================================================
+#  PBGitBridge .gitignore
+#  原则：入库的是"可再生的文本源码 + 文档"，其余一律忽略。
+# ============================================================
+
+# ---- MinGW 工具链（~1.3GB，见发布包）----
+tools/
+*.zip
+
+# ---- 编译产物（build.bat 可重建）----
+*.exe
+*.dll
+*.dll.*
+*.map
+*.o
+*.obj
+*.res
+*.lib
+*.a
+*.bmp
+
+# ---- 打包 / 发布（发布包在 E:\PBGitBridge\release）----
+release/
+*.zip
+*.pbl
+*.pbc
+
+# ---- 运行日志与状态（agent/桥接/同步器的本机痕迹）----
+*.log
+pbgitbridge.log
+pbgitbridge_agent_py.log
+pb9git_sync.log
+pbgitbridge_stderr.txt
+pbgitbridge_merge_*/
+tracked_cache*.bin
+import_state*.txt
+import_failed.txt
+import_exclude.txt
+checkedout*.txt
+*.lnk
+
+# ---- Python ----
+__pycache__/
+*.pyc
+
+# ---- 临时 / 备份 ----
+*.bak
+*.tmp
+*.old*
+*_old*
+*.new
+*.orig
+*.rej
+*~
+
+# ---- 编辑器 / 工具 ----
+.vscode/
+.idea/
+*.swp
+desktop.ini
+Thumbs.db
