@@ -1,5 +1,7 @@
 # PBGitBridge
 
+> **下载安装包**：[PBGitBridge v1.3 Release](https://github.com/EricTsai1984/PBGitBridge/releases/latest) → 附件 `PBGitBridge_v1.3.zip`（14.1 MB，含 python64、DLL、安装脚本与手册）
+
 PowerBuilder（PB9 / PB12.6）MSSCCI 源控接口到 Git 的桥接插件，让 PB IDE 内的
 签入 / 签出 / Get Latest Version / 刷新状态直接操作 Git 仓库（push / pull --rebase
 / 自动导入 PBL），无需退出 IDE。
@@ -35,9 +37,9 @@ docs/                    使用手册、故障排查手册
 
 ## 快速开始
 
-0. 从 [GitHub Releases](https://github.com/EricTsai1984/PBGitBridge/releases/latest) 下载 `PBGitBridge_v1.3.zip`；
-1. 解压发布包（含 python64）到固定目录，右键 `install.bat` 管理员运行；
-2. 重启 PB，Source Control 里选 **PB Git Bridge**，连上工作区即可开始。
+1. 从 [GitHub Releases](https://github.com/EricTsai1984/PBGitBridge/releases/latest) 下载 `PBGitBridge_v1.3.zip`；
+2. 解压发布包（含 python64）到固定目录，右键 `install.bat` 管理员运行；
+3. 重启 PB，Source Control 里选 **PB Git Bridge**，连上工作区即可开始。
 
 **零配置**（v1.3 起）：仓库根从工作区连接自动向上找 `.git`；`.pbw` 自动扫描
 工作区目录（多个 .pbw 时优先选与目录同名的）；`PB90.EXE` 自动读 Sybase 安装
