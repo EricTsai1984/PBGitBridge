@@ -35,6 +35,7 @@ docs/                    使用手册、故障排查手册
 
 ## 快速开始
 
+0. 从 [GitHub Releases](https://github.com/EricTsai1984/PBGitBridge/releases/latest) 下载 `PBGitBridge_v1.3.zip`；
 1. 解压发布包（含 python64）到固定目录，右键 `install.bat` 管理员运行；
 2. 重启 PB，Source Control 里选 **PB Git Bridge**，连上工作区即可开始。
 
