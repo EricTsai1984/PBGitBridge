@@ -2470,6 +2470,98 @@ static SCCRTN stage_files(GITCTX *ctx, LONG nFiles, LPCSTR *lpFileNames)
     return SCC_OK;
 }
 
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Parse a "U+XXXX" escape (UTF-16 code unit) at s; return 6 on match. */
+static int uplus_cp(const char *s, unsigned long *cp)
+{
+    int i, v = 0;
+    if (!s || s[0] != 'U' || s[1] != '+') return 0;
+    for (i = 2; i < 6; i++) {
+        int d = hex_digit(s[i]);
+        if (d < 0) return 0;
+        v = (v << 4) | d;
+    }
+    *cp = (unsigned long)v;
+    return 6;
+}
+
+static int utf8_put_cp(char *dst, int cap, int *len, unsigned long cp)
+{
+    int n, k;
+    static const unsigned char lead[4] = {0, 0xC0, 0xE0, 0xF0};
+    if (cp < 0x80) n = 1;
+    else if (cp < 0x800) n = 2;
+    else if (cp < 0x10000) n = 3;
+    else if (cp <= 0x10FFFF) n = 4;
+    else return 0;
+    if (*len + n >= cap) return 0;
+    if (n == 1) dst[(*len)++] = (char)cp;
+    else {
+        dst[(*len)++] = (char)(lead[n - 1] | (cp >> (6 * (n - 1))));
+        for (k = n - 2; k >= 0; k--)
+            dst[(*len)++] = (char)(0x80 | ((cp >> (6 * k)) & 0x3F));
+    }
+    return 1;
+}
+
+/* PB12.6 serializes non-ASCII characters in MSSCCI comments as literal
+ * "U+XXXX" (UTF-16 code unit) text, e.g. "U+4FEEU+6539" means "修改".
+ * Decode those escapes into real UTF-8 so git commit messages preserve the
+ * user's original Chinese comment. Returns 1 when any escape was decoded. */
+static int decode_comment_uplus(const char *src_u8, char *dst, int dstsz)
+{
+    int i = 0, len = 0, decoded = 0;
+    if (!src_u8 || !dst || dstsz <= 0) return 0;
+    dst[0] = '\0';
+    while (src_u8[i]) {
+        unsigned long cp, lo;
+        int n = uplus_cp(src_u8 + i, &cp);
+        if (n == 6 && cp >= 0xD800 && cp <= 0xDBFF &&
+            uplus_cp(src_u8 + i + 6, &lo) == 6 &&
+            lo >= 0xDC00 && lo <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            n = 12;
+        }
+        if (n > 0) {
+            if (!utf8_put_cp(dst, dstsz, &len, cp)) break;
+            i += n;
+            decoded = 1;
+        } else {
+            if (len + 1 >= dstsz) break;
+            dst[len++] = src_u8[i++];
+        }
+    }
+    dst[len] = '\0';
+    return decoded;
+}
+
+/* Convert an SCC comment (ANSI/GBK, possibly PB12.6 "U+XXXX" escapes) to
+ * UTF-8 suitable for `git commit -m`. */
+static void make_commit_comment(LPCSTR lpComment, const char *fallback,
+                                char *out, int outsz)
+{
+    char ansi_u8[1024];
+    int decoded;
+    if (lpComment && *lpComment) {
+        if (!ansi_to_utf8(lpComment, ansi_u8, sizeof(ansi_u8))) {
+            strncpy(ansi_u8, lpComment, sizeof(ansi_u8) - 1);
+            ansi_u8[sizeof(ansi_u8) - 1] = '\0';
+        }
+        decoded = decode_comment_uplus(ansi_u8, out, outsz);
+        if (decoded) pb_log("  comment U+XXXX decoded: %s", out);
+    } else {
+        strncpy(out, fallback, (size_t)outsz - 1);
+        out[outsz - 1] = '\0';
+    }
+}
+
 /* Commit staged changes; made_commit=1 only when a new commit was created. */
 static SCCRTN commit_files(GITCTX *ctx, LPCSTR lpComment, int *made_commit)
 {
@@ -2481,9 +2573,7 @@ static SCCRTN commit_files(GITCTX *ctx, LPCSTR lpComment, int *made_commit)
     *made_commit = 0;
     if (!ctx || !ctx->active) return SCC_E_PROJNOTOPEN;
 
-    if (lpComment && *lpComment) ansi_to_utf8(lpComment, comment_u8, sizeof(comment_u8));
-    else strncpy(comment_u8, "PB9 checkin", sizeof(comment_u8) - 1);
-    comment_u8[sizeof(comment_u8) - 1] = '\0';
+    make_commit_comment(lpComment, "PB9 checkin", comment_u8, sizeof(comment_u8));
     /* avoid breaking command line with quotes in comment */
     for (i = 0; comment_u8[i]; i++) if (comment_u8[i] == '"') comment_u8[i] = '\'';
     /* Nothing staged? `git commit -q` on a large repo with untracked files
@@ -3314,9 +3404,8 @@ __declspec(dllexport) SCCRTN __cdecl SccRemove(
         return SCC_E_NONSPECIFICERROR;
     }
     /* Commit and push the deletion right away (no separate Check In needed) */
-    if (lpComment && *lpComment) ansi_to_utf8(lpComment, comment_u8, sizeof(comment_u8));
-    else strncpy(comment_u8, "PB9 remove from source control", sizeof(comment_u8) - 1);
-    comment_u8[sizeof(comment_u8) - 1] = '\0';
+    make_commit_comment(lpComment, "PB9 remove from source control",
+                        comment_u8, sizeof(comment_u8));
     for (i = 0; comment_u8[i]; i++) if (comment_u8[i] == '"') comment_u8[i] = '\'';
     snprintf(cmd, sizeof(cmd), "-C \"%s\" commit -q -m \"%s\" -- %s",
              ctx->repo_utf8, comment_u8, paths);
