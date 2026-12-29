@@ -120,6 +120,12 @@ static void tool_path(const char *name, char *out, size_t sz)
 static char g_link_u8[MAXU8] = "";
 static char g_target_u8[MAXU8] = "";
 static char g_sync_exe[MAXU8] = "";
+/* Workspace-root ws_objects path relative to the git repo (forward slashes,
+ * no trailing slash), set on each SccOpenProject. Secondary targets in subdirs
+ * (e.g. update\app.pbt) ask PB for <proj>/update/<obj> because .pbg paths are
+ * relative to that .pbg; under the single-ws_objects layout the canonical Git
+ * file is <proj>/ws_objects/<obj>. map_ws_rel falls back to this prefix. */
+static char g_wso_pref[MAXU8] = "";
 /* Auto-detected PB9 rebuild inputs (only feed PBGitSync.exe). Ini values
  * (PBW=/PB90=) always win when present. */
 static char g_pbw_auto[MAXU8] = "";    /* first *.pbw found in the PB workspace dir */
@@ -1592,6 +1598,17 @@ __declspec(dllexport) SCCRTN __cdecl SccOpenProject(
         pb_log("  import paths: project=%s wso=%s state=%s",
                ctx->imp_project, ctx->imp_wso[0] ? ctx->imp_wso : "(none)",
                ctx->imp_state[0] ? ctx->imp_state : "(none)");
+        if (ctx->imp_wso[0]) {
+            char wso_rel[MAXU8];
+            if (rel_path_u8(ctx->repo_utf8, ctx->imp_wso, wso_rel, sizeof(wso_rel))) {
+                strncpy(g_wso_pref, wso_rel, MAXU8 - 1); g_wso_pref[MAXU8 - 1] = '\0';
+                pb_log("  map fallback: workspace ws_objects rel=[%s]", g_wso_pref);
+            } else {
+                g_wso_pref[0] = '\0';
+            }
+        } else {
+            g_wso_pref[0] = '\0';
+        }
     }
 
     pb_log("SccOpenProject OK repo=%s", ctx->repo_ansi);
@@ -1684,6 +1701,27 @@ static int map_ws_rel(const char *rel, const char *tracked, size_t tracked_len,
         snprintf(out, (size_t)outsz, "%.*s/ws_objects/%.*s.pbg",
                  (int)dirlen, rel, (int)(dot - base), base);
         if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
+    }
+
+    /* Secondary target fallback: <proj>/<sub>/<file> -> <proj>/ws_objects/<file>.
+     * Only accept paths strictly inside this workspace, and only when the
+     * subdirectory has no own ws_objects hit above. */
+    if (g_wso_pref[0]) {
+        size_t wlen = strlen(g_wso_pref);
+        size_t plen = wlen > 11 ? wlen - 11 : 0; /* strip "/ws_objects" */
+        if (plen > 0 && dirlen > plen &&
+            strncmp(rel, g_wso_pref, plen) == 0 && rel[plen] == '/') {
+            snprintf(out, (size_t)outsz, "%s/%s", g_wso_pref, base);
+            if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
+            if (dot && _stricmp(dot, ".pbl") == 0) {
+                snprintf(out, (size_t)outsz, "%s/%.*s.pbt",
+                         g_wso_pref, (int)(dot - base), base);
+                if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
+                snprintf(out, (size_t)outsz, "%s/%.*s.pbg",
+                         g_wso_pref, (int)(dot - base), base);
+                if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
+            }
+        }
     }
     return 0;
 }
