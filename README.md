@@ -41,10 +41,7 @@ docs/                    使用手册、故障排查手册
 2. 解压发布包（含 python64）到固定目录，右键 `install.bat` 管理员运行；
 3. 重启 PB，Source Control 里选 **PB Git Bridge**，连上工作区即可开始。
 
-**零配置**（v1.3 起）：仓库根从工作区连接自动向上找 `.git`；`.pbw` 自动扫描
-工作区目录（多个 .pbw 时优先选与目录同名的）；`PB90.EXE` 自动读 Sybase 安装
-注册表（Location 值，任意安装盘）再退回常见路径。`bridge.ini` 只需按需微调
-（`PullOnGet` / `MergeTool` / 多仓库时用 `Repo=` 指认主仓库等，见使用手册 §5）。
+**安装即可用，无需编辑任何配置文件。**
 
 详见 `docs/使用手册.md`；排障见 `docs/故障排查手册.md`。
 
