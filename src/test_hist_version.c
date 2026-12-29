@@ -28,13 +28,22 @@ typedef struct {
 } IEXP;
 
 static int g_idx = 0;
+static int g_bad_fields = 0;
 static char g_vers[16][64];
 
 static int __cdecl ex_cb(void *parm, void *pparm)
 {
     IEXP *p = (IEXP *)pparm;
     (void)parm;
-    if (p && p->version) {
+    if (!p) { g_bad_fields++; g_idx++; return 0; }
+    if (p->cb != sizeof(IEXP) || p->status != 1 ||
+        p->dw1 || p->dw2 || p->dw3 || p->dw4 || p->dw5 || !p->object) {
+        printf("  BAD INFOEXCALLBACKPARM cb=%lu status=%lu dw=(%lu,%lu,%lu,%lu,%lu) object=%p\n",
+               p->cb, p->status, p->dw1, p->dw2, p->dw3, p->dw4, p->dw5,
+               (void *)p->object);
+        g_bad_fields++;
+    }
+    if (p->version) {
         strncpy(g_vers[g_idx], p->version, sizeof(g_vers[0]) - 1);
         g_vers[g_idx][sizeof(g_vers[0]) - 1] = '\0';
     }
@@ -92,6 +101,7 @@ int main(int argc, char **argv)
     if (pUninit) pUninit(ctx);
     FreeLibrary(h);
     free(files); free(st);
+    printf("INFOEXCALLBACKPARM bad_fields=%d\n", g_bad_fields);
     printf("DONE\n");
-    return 0;
+    return g_bad_fields ? 1 : 0;
 }

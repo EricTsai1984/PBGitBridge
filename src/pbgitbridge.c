@@ -1855,9 +1855,15 @@ typedef int (*INFOEXCALLBACK)(LPVOID cbParm, INFOEXCALLBACKPARM *parm);
  *   "<mode> blob <40-hex sha>\t<path>\0"
  * Returning a per-object version prevents PB12.6 from treating every object
  * as out of sync after an unrelated commit. */
-static const char *tree_blob_version(const char *rel_u8)
+/* Each callback gets its own persistent slot: PB12.6 may keep the version
+ * pointer after cbFunc returns instead of copying it immediately. */
+#define VER_SLOTS 512
+static char g_vers[VER_SLOTS][16];
+static char g_vers_empty[16] = "";
+
+static const char *tree_blob_version(const char *rel_u8, long slot)
 {
-    static char ver[16];
+    char *ver = g_vers[(slot >= 0 && slot < VER_SLOTS) ? slot : VER_SLOTS - 1];
     const char *p = g_q_tree, *end = g_q_tree + g_q_tree_len;
     size_t rlen = rel_u8 ? strlen(rel_u8) : 0;
     ver[0] = '\0';
@@ -2003,14 +2009,19 @@ static SCCRTN scc_query_info_impl(
             pb_log("  query RAW=[%s] rel=[%s] map=[%s] tracked=%d mod=%d outdate=%d co=%d st=0x%lx cached=%d ver=%s",
                    lpFileNames[i], rel, in_tracked ? rel_map : "-", in_tracked, in_mod,
                    in_outdate, in_co, st, cached,
-                   in_tracked ? tree_blob_version(rel_map) : "-");
+                   in_tracked ? tree_blob_version(rel_map, i) : "-");
             if (cbFunc) {
-                /* Mirror pbscc: status stays 1, object = the path PB passed
-                 * in, version = tip blob hash of THIS object (empty when not
-                 * tracked). PB12.6 compares this against the version stored
-                 * in the PBL to decide whether the object is out of sync. */
+                /* Mirror pbscc: cb=size, status=1 (controlled), all reserved
+                 * fields zero, object = the path PB passed in, version = tip
+                 * blob hash of THIS object (empty when not tracked). Leaving
+                 * this struct uninitialized makes PB12.6 read random stack
+                 * garbage and can crash PBVM126 during a later Check Out. */
+                memset(&cbp, 0, sizeof(cbp));
+                cbp.cb = sizeof(cbp);
+                cbp.status = 1;
                 cbp.object = (LPSTR)lpFileNames[i];
-                cbp.version = in_tracked ? (LPSTR)tree_blob_version(rel_map) : (LPSTR)"";
+                cbp.version = in_tracked ? (LPSTR)tree_blob_version(rel_map, i)
+                                         : (LPSTR)g_vers_empty;
                 cbFunc(cbParm, &cbp);
             }
         }
