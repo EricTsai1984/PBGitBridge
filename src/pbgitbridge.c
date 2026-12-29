@@ -188,6 +188,13 @@ static DWORD g_q_remote_changed_len = 0;
 static DWORD g_q_remote_changed_tick = 0;
 static char g_q_head_short[64] = "";
 static char g_q_upstream_short[64] = "";
+/* Per-object version strings for SccQueryInfoEx (blob SHA of HEAD:<path>).
+ * PowerBuilder compares the version stored in each PBL against the tip
+ * version returned by the callback; a global HEAD hash would mark every
+ * object out of sync after any commit, so versions must be per-object. */
+static char g_q_tree[RAW_SIZE];
+static DWORD g_q_tree_len = 0;
+static DWORD g_q_tree_tick = 0;
 static void pb_log(const char *fmt, ...);
 static void save_tracked_cache(void)
 {
@@ -1843,6 +1850,35 @@ typedef struct {
 } INFOEXCALLBACKPARM;
 typedef int (*INFOEXCALLBACK)(LPVOID cbParm, INFOEXCALLBACKPARM *parm);
 
+/* Look up the HEAD blob hash for one repo-relative UTF-8 path in the cached
+ * `git ls-tree -r -z HEAD` output. Each entry is:
+ *   "<mode> blob <40-hex sha>\t<path>\0"
+ * Returning a per-object version prevents PB12.6 from treating every object
+ * as out of sync after an unrelated commit. */
+static const char *tree_blob_version(const char *rel_u8)
+{
+    static char ver[16];
+    const char *p = g_q_tree, *end = g_q_tree + g_q_tree_len;
+    size_t rlen = rel_u8 ? strlen(rel_u8) : 0;
+    ver[0] = '\0';
+    if (!rlen || !g_q_tree_len) return ver;
+    while (p < end) {
+        const char *tab = memchr(p, '\t', (size_t)(end - p));
+        const char *nul = tab ? memchr(tab + 1, '\0', (size_t)(end - tab - 1)) : NULL;
+        size_t plen;
+        if (!tab || !nul) break;
+        plen = (size_t)(nul - (tab + 1));
+        if (plen == rlen && _strnicmp(tab + 1, rel_u8, rlen) == 0 &&
+            tab - p >= 52 && memcmp(p + 7, "blob ", 5) == 0) {
+            memcpy(ver, p + 12, 8);
+            ver[8] = '\0';
+            return ver;
+        }
+        p = nul + 1;
+    }
+    return ver;
+}
+
 /* Query status for files in one shot using git ls-files + git status.
  * Shared by SccQueryInfo (PB9 path) and SccQueryInfoEx (PB11+/PB12.6 path):
  * identical status computation, Ex additionally fires the version callback. */
@@ -1855,7 +1891,7 @@ static SCCRTN scc_query_info_impl(
     char out[MAXANSI];
     DWORD now = GetTickCount();
     long i;
-    int rc1 = 0, rc2 = 0, cached = 0;
+    int rc1 = 0, rc2 = 0, rc3 = 0, cached = 0;
     INFOEXCALLBACKPARM cbp;
 
     if (!ctx || !ctx->active) return SCC_E_PROJNOTOPEN;
@@ -1901,6 +1937,19 @@ static SCCRTN scc_query_info_impl(
             if (g_q_tracked_len == 0) load_persisted_tracked();
             if (g_q_tracked_len > 0) { rc1 = 0; cached = 1; }
             else g_q_tracked_tick = 0;
+        }
+        /* Per-object tip version (blob hash at HEAD) for SccQueryInfoEx.
+         * Single ls-tree -r -z call covers the whole repo; keep output in
+         * UTF-8 (no ANSI conversion) and preserve the last good snapshot
+         * when git spawn is temporarily blocked. */
+        snprintf(cmd, sizeof(cmd), "-C \"%s\" ls-tree -r -z HEAD", ctx->repo_utf8);
+        rc3 = git_run(cmd, NULL, 0, GIT_TIMEOUT_MS);
+        if (rc3 == 0 && g_raw_len < sizeof(g_q_tree)) {
+            memcpy(g_q_tree, g_raw, (size_t)g_raw_len + 1);
+            g_q_tree_len = g_raw_len;
+            g_q_tree_tick = GetTickCount();
+        } else if (rc3 == 0) {
+            g_q_tree_len = 0;
         }
         snprintf(cmd, sizeof(cmd), "-C \"%s\" -c core.quotepath=false status --porcelain -z --untracked-files=no", ctx->repo_utf8);
         rc2 = git_run(cmd, out, sizeof(out), GIT_TIMEOUT_MS);
@@ -1951,15 +2000,17 @@ static SCCRTN scc_query_info_impl(
                 else if (g_query_status_extra) st |= g_query_status_extra;
                 if (in_co) st |= SCC_STATUS_CHECKEDOUT | SCC_STATUS_OUTBYUSER;
             }
-            pb_log("  query RAW=[%s] rel=[%s] map=[%s] tracked=%d mod=%d outdate=%d co=%d st=0x%lx cached=%d",
+            pb_log("  query RAW=[%s] rel=[%s] map=[%s] tracked=%d mod=%d outdate=%d co=%d st=0x%lx cached=%d ver=%s",
                    lpFileNames[i], rel, in_tracked ? rel_map : "-", in_tracked, in_mod,
-                   in_outdate, in_co, st, cached);
+                   in_outdate, in_co, st, cached,
+                   in_tracked ? tree_blob_version(rel_map) : "-");
             if (cbFunc) {
-                /* Mirror pbscc exactly: status stays 1, object = the path PB
-                 * passed in, version = HEAD short hash (or empty when the
-                 * object is not tracked). */
+                /* Mirror pbscc: status stays 1, object = the path PB passed
+                 * in, version = tip blob hash of THIS object (empty when not
+                 * tracked). PB12.6 compares this against the version stored
+                 * in the PBL to decide whether the object is out of sync. */
                 cbp.object = (LPSTR)lpFileNames[i];
-                cbp.version = in_tracked ? g_q_head_short : (LPSTR)"";
+                cbp.version = in_tracked ? (LPSTR)tree_blob_version(rel_map) : (LPSTR)"";
                 cbFunc(cbParm, &cbp);
             }
         }
@@ -3368,10 +3419,8 @@ __declspec(dllexport) SCCRTN __cdecl SccDiff(LPVOID c, HWND h, LPCSTR f, LONG d,
 {
     GITCTX *ctx = (GITCTX *)c;
     static char tracked[RAW_SIZE];
-    char rel[MAXU8], rel_map[MAXU8], dir[MAXU8];
+    char rel[MAXU8], rel_map[MAXU8];
     char src_u8[MAXU8], src_ansi[MAXANSI];
-    char *slash;
-    const char *base;
     DWORD tlen;
     DWORD attr;
     int eq;
@@ -3392,14 +3441,9 @@ __declspec(dllexport) SCCRTN __cdecl SccDiff(LPVOID c, HWND h, LPCSTR f, LONG d,
             tlen = g_q_tracked_len;
         }
     }
-    if (!map_ws_rel(rel, tracked, tlen, rel_map, sizeof(rel_map))) {
-        strncpy(dir, rel, sizeof(dir) - 1);
-        dir[sizeof(dir) - 1] = '\0';
-        slash = strrchr(dir, '/');
-        if (!slash) return SCC_I_FILENOTAFFECTED;
-        *slash = '\0';
-        base = slash + 1;
-        snprintf(rel_map, sizeof(rel_map), "%s/ws_objects/%s", dir, base);
+    if (!map_ws_rel(rel, tracked, tlen, rel_map, sizeof(rel_map)) &&
+        !derive_ws_rel(rel, rel_map, sizeof(rel_map))) {
+        return SCC_I_FILENOTAFFECTED;
     }
     snprintf(src_u8, sizeof(src_u8), "%s/%s", ctx->repo_utf8, rel_map);
     slash_to_back(src_u8);
@@ -4175,7 +4219,10 @@ __declspec(dllexport) SCCRTN __cdecl SccHistory(LPVOID c, HWND h, LONG n, LPCSTR
         strncpy(f_utf8, f[0], sizeof(f_utf8) - 1);
         f_utf8[sizeof(f_utf8) - 1] = '\0';
     }
-    props_canon(ctx->repo_utf8, f_utf8, canon, sizeof(canon));
+    /* props_canon -> rel_path_u8 expects an ANSI (GBK) path and converts it
+     * internally; passing f_utf8 here would double-convert Chinese directory
+     * names into mojibake and git log would find no commits. */
+    props_canon(ctx->repo_utf8, f[0], canon, sizeof(canon));
     pb_log("  history object [%s] -> [%s]", f_utf8, canon);
     if (!canon[0]) {
         char msg[640];
@@ -4191,6 +4238,8 @@ __declspec(dllexport) SCCRTN __cdecl SccHistory(LPVOID c, HWND h, LONG n, LPCSTR
         msgbox_u8(h, "读取提交历史失败 (git log 出错，详见日志)", "提交历史");
         return SCC_OK;
     }
+    /* Test hook for headless regression harnesses; normal IDE runs never set it. */
+    if (getenv("PBGITBRIDGE_HIST_NOUI")) return SCC_OK;
     hist_open(h, ctx, f[0], f_utf8, canon);
     return SCC_OK;
 }
@@ -4206,7 +4255,7 @@ __declspec(dllexport) SCCRTN __cdecl SccProperties(LPVOID c, HWND h, LPCSTR f)
         strncpy(f_utf8, f, sizeof(f_utf8) - 1);
         f_utf8[sizeof(f_utf8) - 1] = '\0';
     }
-    props_canon(ctx->repo_utf8, f_utf8, canon, sizeof(canon));
+    props_canon(ctx->repo_utf8, f, canon, sizeof(canon));
     co = canon[0] && co_has(canon);
     mod = canon[0] && in_nul_list(g_q_status, g_q_status_len, canon, 1);
     snprintf(msg, sizeof(msg),
