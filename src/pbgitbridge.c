@@ -1710,7 +1710,7 @@ static int map_ws_rel(const char *rel, const char *tracked, size_t tracked_len,
         size_t wlen = strlen(g_wso_pref);
         size_t plen = wlen > 11 ? wlen - 11 : 0; /* strip "/ws_objects" */
         if (plen > 0 && dirlen > plen &&
-            strncmp(rel, g_wso_pref, plen) == 0 && rel[plen] == '/') {
+            _strnicmp(rel, g_wso_pref, plen) == 0 && rel[plen] == '/') {
             snprintf(out, (size_t)outsz, "%s/%s", g_wso_pref, base);
             if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
             if (dot && _stricmp(dot, ".pbl") == 0) {
