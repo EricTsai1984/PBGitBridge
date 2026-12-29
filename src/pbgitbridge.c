@@ -1876,8 +1876,15 @@ static const char *tree_blob_version(const char *rel_u8, long slot)
         plen = (size_t)(nul - (tab + 1));
         if (plen == rlen && _strnicmp(tab + 1, rel_u8, rlen) == 0 &&
             tab - p >= 52 && memcmp(p + 7, "blob ", 5) == 0) {
-            memcpy(ver, p + 12, 8);
-            ver[8] = '\0';
+            /* PB12.6/PBNative store SCC versions as numeric revision strings
+             * (pbscc returns SVN revisions). Emit an 8-digit decimal derived
+             * from the blob hash: stable, per-object, and purely numeric. */
+            char hex[9];
+            unsigned long num;
+            memcpy(hex, p + 12, 8);
+            hex[8] = '\0';
+            num = strtoul(hex, NULL, 16) % 100000000UL;
+            snprintf(ver, 16, "%08lu", num);
             return ver;
         }
         p = nul + 1;
