@@ -1646,6 +1646,7 @@ __declspec(dllexport) SCCRTN __cdecl SccOpenProject(
             char nm[80], legacy[MAXU8];
             if (!rel_path_u8(ctx->repo_utf8, ctx->imp_wso, g_wso_pref, sizeof(g_wso_pref)))
                 g_wso_pref[0] = '\0';
+            pb_log("  ws rel prefix: [%s]", g_wso_pref);
             repo_state_name(ctx->repo_utf8, nm, sizeof(nm));
             tool_path(nm, ctx->imp_state, MAXU8);
             /* first use of a per-repo state file: seed it from the legacy
@@ -3128,8 +3129,36 @@ static int stage_to_pb9(GITCTX *ctx, LPCSTR ansi_file,
     }
     snprintf(src_u8, sizeof(src_u8), "%s/%s", ctx->repo_utf8, rel_map);
     slash_to_back(src_u8);
-    if (!utf8_to_ansi(src_u8, src_ansi, sizeof(src_ansi))) return 0;
+    if (!utf8_to_ansi(src_u8, src_ansi, sizeof(src_ansi))) {
+        pb_log("  stage: utf8_to_ansi FAILED for [%s]", src_u8);
+        return 0;
+    }
     a = GetFileAttributesA(src_ansi);
+    /* Stale tracked cache (e.g. persisted snapshot from before a layout
+     * change) can map to a directory that no longer exists. Fall back to the
+     * workspace root ws_objects, matching the shared-PBL layout. */
+    if (a == INVALID_FILE_ATTRIBUTES && g_wso_pref[0]) {
+        char fb[MAXU8], fb_u8[MAXU8], fb_ansi[MAXANSI];
+        const char *bs = strrchr(rel_map, '/');
+        DWORD a2;
+        if (bs && _strnicmp(rel_map, g_wso_pref, strlen(g_wso_pref)) != 0) {
+            /* g_wso_pref is UTF-8: build the full path in UTF-8 around
+             * repo_utf8, then convert once - never mix encodings. */
+            snprintf(fb, sizeof(fb), "%s/%s", g_wso_pref, bs + 1);
+            snprintf(fb_u8, sizeof(fb_u8), "%s/%s", ctx->repo_utf8, fb);
+            slash_to_back(fb_u8);
+            a2 = INVALID_FILE_ATTRIBUTES;
+            if (utf8_to_ansi(fb_u8, fb_ansi, sizeof(fb_ansi)))
+                a2 = GetFileAttributesA(fb_ansi);
+            pb_log("  stage fallback try: [%s] attr=0x%lx", fb_ansi, (unsigned long)a2);
+            if (a2 != INVALID_FILE_ATTRIBUTES) {
+                pb_log("  stage fallback: [%s] -> [%s]", src_ansi, fb_ansi);
+                strncpy(src_u8, fb_u8, sizeof(src_u8) - 1); src_u8[sizeof(src_u8) - 1] = '\0';
+                strcpy(src_ansi, fb_ansi);
+                a = a2;
+            }
+        }
+    }
     if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) return 0;
     /* destination may be read-only from a previous get */
     set_file_ro(ansi_file, 0);
