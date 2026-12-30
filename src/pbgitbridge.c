@@ -145,6 +145,13 @@ static char g_exclude_file[MAXU8] = "";
 static char g_job_proj[MAXU8] = "";
 static char g_job_wso[MAXU8] = "";
 static char g_job_state[MAXU8] = "";
+/* Workspace-root ws_objects path relative to the git repo (forward slashes,
+ * no trailing slash), set on each SccOpenProject. Main and sub targets share
+ * one PBL set, so object names are unique workspace-wide: a sub-target path
+ * like <proj>/update/<obj> must resolve to the same tracked source file as
+ * the main target's <proj>/<obj>, i.e. <proj>/ws_objects/<obj>. Used by
+ * map_ws_rel (tracked-hit fallback) and derive_ws_rel (brand-new objects). */
+static char g_wso_pref[MAXU8] = "";
 static DWORD g_last_get_tick = 0;
 static int g_get_dirty = 0;
 static HANDLE g_watch_thread = NULL;
@@ -1634,8 +1641,11 @@ __declspec(dllexport) SCCRTN __cdecl SccOpenProject(
             pb_log("  online import: no ws_objects under %s (auto import off)", proj);
             ctx->imp_wso[0] = '\0';
             ctx->imp_state[0] = '\0';
+            g_wso_pref[0] = '\0';
         } else {
             char nm[80], legacy[MAXU8];
+            if (!rel_path_u8(ctx->repo_utf8, ctx->imp_wso, g_wso_pref, sizeof(g_wso_pref)))
+                g_wso_pref[0] = '\0';
             repo_state_name(ctx->repo_utf8, nm, sizeof(nm));
             tool_path(nm, ctx->imp_state, MAXU8);
             /* first use of a per-repo state file: seed it from the legacy
@@ -1743,6 +1753,27 @@ static int map_ws_rel(const char *rel, const char *tracked, size_t tracked_len,
         snprintf(out, (size_t)outsz, "%.*s/ws_objects/%.*s.pbg",
                  (int)dirlen, rel, (int)(dot - base), base);
         if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
+    }
+
+    /* Sub-target fallback: main and sub targets share one PBL set, so the
+     * tracked source of a sub-target object lives in the workspace root's
+     * ws_objects. <proj>/update/<file> -> <proj>/ws_objects/<file>. */
+    if (g_wso_pref[0]) {
+        size_t wlen = strlen(g_wso_pref);
+        size_t plen = wlen > 11 ? wlen - 11 : 0; /* strip "/ws_objects" */
+        if (plen > 0 && dirlen > plen &&
+            _strnicmp(rel, g_wso_pref, plen) == 0 && rel[plen] == '/') {
+            snprintf(out, (size_t)outsz, "%s/%s", g_wso_pref, base);
+            if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
+            if (dot && _stricmp(dot, ".pbl") == 0) {
+                snprintf(out, (size_t)outsz, "%s/%.*s.pbt",
+                         g_wso_pref, (int)(dot - base), base);
+                if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
+                snprintf(out, (size_t)outsz, "%s/%.*s.pbg",
+                         g_wso_pref, (int)(dot - base), base);
+                if (in_nul_list(tracked, tracked_len, out, 0)) return 1;
+            }
+        }
     }
 
     return 0;
@@ -2088,6 +2119,20 @@ static int derive_ws_rel(const char *rel, char *out, int outsz)
     if (dirlen >= 11 && memcmp(rel + dirlen - 11, "/ws_objects", 11) == 0) return 0;
     if (dirlen == 10 && memcmp(rel, "ws_objects", 10) == 0) return 0;
     if (dirlen == 11 && memcmp(rel, "/ws_objects", 11) == 0) return 0;
+
+    /* Sub-target fallback for brand-new objects (not yet in git ls-files):
+     * main and sub targets share one PBL set, so a new sub-target object
+     * like <proj>/update/<obj> belongs in the workspace root's ws_objects,
+     * matching map_ws_rel. */
+    if (g_wso_pref[0]) {
+        size_t wlen = strlen(g_wso_pref);
+        size_t plen = wlen > 11 ? wlen - 11 : 0; /* strip "/ws_objects" */
+        if (plen > 0 && dirlen > plen &&
+            _strnicmp(rel, g_wso_pref, plen) == 0 && rel[plen] == '/') {
+            snprintf(out, (size_t)outsz, "%s/%s", g_wso_pref, slash + 1);
+            return 1;
+        }
+    }
 
     snprintf(out, (size_t)outsz, "%.*s/ws_objects/%s", (int)dirlen, rel, slash + 1);
     return 1;

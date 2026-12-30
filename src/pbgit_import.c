@@ -300,8 +300,14 @@ static void base_name(const char *src, char *out, int outsz)
 
 static int load_orca(void)
 {
-    HMODULE h = LoadLibraryA("E:\\Sybase\\Shared\\PowerBuilder\\pborc90.dll");
-    if (!h) { fprintf(stderr, "LoadLibrary pborc90.dll failed %lu\n", GetLastError()); return 0; }
+    /* Default is the PB9 ORCA; PB12.6 repositories must override it via the
+     * PBGITBRIDGE_ORCA environment variable (or --orca) because a PB9 ORCA
+     * cannot open PB12.6-format PBLs ("failed to open" on SetLibraryList). */
+    const char *orca = getenv("PBGITBRIDGE_ORCA");
+    HMODULE h;
+    if (!orca || !*orca) orca = "E:\\Sybase\\Shared\\PowerBuilder\\pborc90.dll";
+    h = LoadLibraryA(orca);
+    if (!h) { fprintf(stderr, "LoadLibrary %s failed %lu\n", orca, GetLastError()); return 0; }
     pSessionOpen    = (FN_SESSIONOPEN)GetProcAddress(h, "PBORCA_SessionOpen");
     pSessionClose   = (FN_SESSIONCLOSE)GetProcAddress(h, "PBORCA_SessionClose");
     pSessionGetError= (FN_SESSIONGETERROR)GetProcAddress(h, "PBORCA_SessionGetError");
